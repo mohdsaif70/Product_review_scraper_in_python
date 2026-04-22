@@ -1,0 +1,30 @@
+
+git --version
+
+brew install git
+
+
+sudo apt install git
+git config --global user.name "Mohd Saif Ali"
+git config --global user.email "mohd.saif732002@gmail.com"
+
+
+git init
+
+
+git add review_scraper.py test_review_scraper.py
+
+
+git commit -m "Initial commit: product review scraper"
+
+
+git remote add origin https://github.com/YOUR_USERNAME/REPO_NAME.git
+
+git branch -M main
+git push -u origin main
+
+
+pip freeze > requirements.txt
+git add requirements.txt
+git commit -m "Add requirements.txt"
+git push
