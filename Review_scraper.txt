@@ -1,0 +1,348 @@
+"""
+Product Review Scraper
+Scrapes, cleans, and stores customer reviews from product pages.
+"""
+
+import re
+import json
+import time
+import logging
+import hashlib
+from datetime import datetime
+from pathlib import Path
+from dataclasses import dataclass, asdict
+from typing import Optional
+from urllib.parse import urlparse, urljoin
+
+import requests
+from bs4 import BeautifulSoup
+
+# ─── Logging Setup ────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
+
+# ─── Data Model ───────────────────────────────────────────────────────────────
+@dataclass
+class Review:
+    id: str
+    source_url: str
+    author: str
+    rating: Optional[float]
+    title: str
+    original_text: str
+    cleaned_text: str
+    date: str
+    scraped_at: str
+
+
+# ─── Text Preprocessor ────────────────────────────────────────────────────────
+class TextPreprocessor:
+    """Cleans review text while preserving original content."""
+
+    # Patterns to strip
+    _HTML_TAG       = re.compile(r"<[^>]+>")
+    _URLS           = re.compile(r"https?://\S+|www\.\S+")
+    _EMAILS         = re.compile(r"\S+@\S+\.\S+")
+    _EXTRA_SPACES   = re.compile(r"[ \t]+")
+    _EXTRA_NEWLINES = re.compile(r"\n{3,}")
+    _SPECIAL_CHARS  = re.compile(r"[^\w\s\.,!?;:\'\"\-\(\)\/]")
+    _VERIFIED_BADGE = re.compile(
+        r"verified\s*(purchase|buyer|review|customer)?", re.I
+    )
+    _HELPFUL_VOTES  = re.compile(
+        r"\d+\s+people?\s+found\s+this\s+(review\s+)?helpful", re.I
+    )
+    _REPORT_ABUSE   = re.compile(r"report\s+abuse", re.I)
+
+    @classmethod
+    def clean(cls, text: str) -> str:
+        if not text:
+            return ""
+        t = text
+        t = cls._HTML_TAG.sub(" ", t)
+        t = cls._URLS.sub("", t)
+        t = cls._EMAILS.sub("", t)
+        t = cls._VERIFIED_BADGE.sub("", t)
+        t = cls._HELPFUL_VOTES.sub("", t)
+        t = cls._REPORT_ABUSE.sub("", t)
+        t = cls._SPECIAL_CHARS.sub("", t)
+        t = cls._EXTRA_SPACES.sub(" ", t)
+        t = cls._EXTRA_NEWLINES.sub("\n\n", t)
+        return t.strip()
+
+
+# ─── Generic Scraper ──────────────────────────────────────────────────────────
+class ReviewScraper:
+    HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    TIMEOUT    = 15   # seconds
+    MAX_RETRIES = 3
+    RETRY_DELAY = 2   # seconds between retries
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update(self.HEADERS)
+
+    # ── Network Layer ──────────────────────────────────────────────────────────
+    def _fetch(self, url: str) -> BeautifulSoup:
+        """Fetch a URL with retry logic and clear error messages."""
+        for attempt in range(1, self.MAX_RETRIES + 1):
+            try:
+                log.info(f"Fetching (attempt {attempt}/{self.MAX_RETRIES}): {url}")
+                resp = self.session.get(url, timeout=self.TIMEOUT)
+                resp.raise_for_status()
+                return BeautifulSoup(resp.text, "lxml")
+
+            except requests.exceptions.ConnectionError:
+                log.error("Network error: Could not connect. Check your internet connection.")
+            except requests.exceptions.Timeout:
+                log.error(f"Request timed out after {self.TIMEOUT}s.")
+            except requests.exceptions.TooManyRedirects:
+                log.error("Too many redirects — the URL may be invalid.")
+                break   # no point retrying
+            except requests.exceptions.HTTPError as e:
+                code = e.response.status_code
+                if code == 403:
+                    log.error("HTTP 403 Forbidden — the site is blocking scrapers.")
+                elif code == 404:
+                    log.error("HTTP 404 Not Found — check the URL.")
+                    break
+                elif code == 429:
+                    log.warning("HTTP 429 Rate-limited — waiting longer before retry.")
+                    time.sleep(self.RETRY_DELAY * 3)
+                else:
+                    log.error(f"HTTP error {code}.")
+            except requests.exceptions.RequestException as e:
+                log.error(f"Unexpected request error: {e}")
+
+            if attempt < self.MAX_RETRIES:
+                log.info(f"Retrying in {self.RETRY_DELAY}s …")
+                time.sleep(self.RETRY_DELAY)
+
+        raise RuntimeError(f"Failed to fetch {url} after {self.MAX_RETRIES} attempts.")
+
+    # ── Review Extraction ──────────────────────────────────────────────────────
+    def _make_id(self, url: str, text: str) -> str:
+        return hashlib.md5(f"{url}|{text[:80]}".encode()).hexdigest()[:12]
+
+    def _extract_rating(self, tag) -> Optional[float]:
+        """Pull a numeric rating from common star-rating patterns."""
+        if tag is None:
+            return None
+        # aria-label="4.0 out of 5 stars", title="4 of 5", data-rating="3.5" …
+        for attr in ("aria-label", "title", "data-rating", "data-score"):
+            val = tag.get(attr, "")
+            m = re.search(r"(\d+(?:\.\d+)?)\s*(?:out\s+of\s+\d+|/\d+|stars?)?", val, re.I)
+            if m:
+                return float(m.group(1))
+        # Check inner text (e.g. "★★★★☆")
+        text = tag.get_text()
+        stars = text.count("★") + text.count("✦") + text.count("⭐")
+        if stars:
+            return float(stars)
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:out\s+of\s*\d+|stars?)", text, re.I)
+        if m:
+            return float(m.group(1))
+        return None
+
+    def _scrape_generic(self, soup: BeautifulSoup, url: str) -> list[Review]:
+        """
+        Heuristic extraction that works across many review site layouts.
+        Looks for common review container patterns.
+        """
+        reviews = []
+        now = datetime.utcnow().isoformat()
+
+        # ── Selector candidates ──────────────────────────────────────────────
+        CONTAINER_SELECTORS = [
+            # Amazon-style
+            "[data-hook='review']",
+            ".review",
+            ".Review",
+            # Generic
+            "[class*='review-item']",
+            "[class*='reviewItem']",
+            "[class*='review_item']",
+            "[class*='customer-review']",
+            "[class*='user-review']",
+            "[id*='review']",
+            "article[class*='review']",
+            # Schema.org microdata
+            "[itemprop='review']",
+        ]
+
+        container = None
+        for sel in CONTAINER_SELECTORS:
+            hits = soup.select(sel)
+            if len(hits) >= 1:
+                log.info(f"Found {len(hits)} review container(s) via selector: {sel!r}")
+                container = hits
+                break
+
+        if not container:
+            log.warning("No structured review containers found — falling back to paragraph heuristics.")
+            container = self._fallback_paragraphs(soup)
+
+        for block in container:
+            # Author
+            author = ""
+            for a_sel in ("[class*='author']", "[class*='name']", "[class*='user']",
+                          "span.a-profile-name", ".reviewer-name", "[itemprop='author']"):
+                a_tag = block.select_one(a_sel)
+                if a_tag and a_tag.get_text(strip=True):
+                    author = a_tag.get_text(strip=True)
+                    break
+
+            # Rating
+            rating = None
+            for r_sel in ("[class*='rating']", "[class*='stars']", "[class*='score']",
+                          "[aria-label*='star']", "[itemprop='ratingValue']",
+                          "span.a-icon-alt", "i[class*='star']"):
+                r_tag = block.select_one(r_sel)
+                if r_tag:
+                    rating = self._extract_rating(r_tag)
+                    if rating is not None:
+                        break
+
+            # Title
+            title = ""
+            for t_sel in ("[class*='title']", "h1", "h2", "h3", "h4",
+                          "[data-hook='review-title']", "[itemprop='name']"):
+                t_tag = block.select_one(t_sel)
+                if t_tag and t_tag.get_text(strip=True):
+                    title = t_tag.get_text(strip=True)
+                    break
+
+            # Body text
+            body = ""
+            for b_sel in ("[class*='body']", "[class*='content']", "[class*='text']",
+                          "[data-hook='review-body']", "[itemprop='reviewBody']", "p"):
+                b_tag = block.select_one(b_sel)
+                if b_tag and len(b_tag.get_text(strip=True)) > 20:
+                    body = b_tag.get_text(separator="\n", strip=True)
+                    break
+            if not body:
+                body = block.get_text(separator="\n", strip=True)
+
+            # Date
+            date = ""
+            for d_sel in ("time", "[class*='date']", "[class*='time']",
+                          "[itemprop='datePublished']"):
+                d_tag = block.select_one(d_sel)
+                if d_tag:
+                    date = (d_tag.get("datetime") or d_tag.get("content")
+                            or d_tag.get_text(strip=True))
+                    if date:
+                        break
+
+            if not body or len(body) < 10:
+                continue
+
+            original = body
+            cleaned  = TextPreprocessor.clean(body)
+
+            reviews.append(Review(
+                id           = self._make_id(url, original),
+                source_url   = url,
+                author       = author or "Anonymous",
+                rating       = rating,
+                title        = TextPreprocessor.clean(title),
+                original_text= original,
+                cleaned_text = cleaned,
+                date         = date,
+                scraped_at   = now,
+            ))
+
+        return reviews
+
+    def _fallback_paragraphs(self, soup: BeautifulSoup):
+        """Last-resort: treat long <p> tags as potential review text."""
+        candidates = [
+            p for p in soup.find_all("p")
+            if len(p.get_text(strip=True)) > 60
+        ]
+        log.info(f"Fallback: found {len(candidates)} paragraph(s).")
+        return candidates
+
+    # ── Public API ─────────────────────────────────────────────────────────────
+    def scrape(self, url: str) -> list[Review]:
+        soup    = self._fetch(url)
+        reviews = self._scrape_generic(soup, url)
+        log.info(f"Extracted {len(reviews)} review(s).")
+        return reviews
+
+
+# ─── Storage ──────────────────────────────────────────────────────────────────
+class ReviewStorage:
+    def __init__(self, output_dir: str = "reviews_output"):
+        self.base = Path(output_dir)
+        self.base.mkdir(parents=True, exist_ok=True)
+
+    def _domain_slug(self, url: str) -> str:
+        domain = urlparse(url).netloc.replace("www.", "").replace(".", "_")
+        return re.sub(r"[^\w]", "_", domain)
+
+    def save(self, reviews: list[Review], url: str) -> Path:
+        slug      = self._domain_slug(url)
+        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        filename  = self.base / f"{slug}_{timestamp}.json"
+
+        payload = {
+            "scraped_at" : datetime.utcnow().isoformat(),
+            "source_url" : url,
+            "total_count": len(reviews),
+            "reviews"    : [asdict(r) for r in reviews],
+        }
+
+        with open(filename, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+        log.info(f"Saved {len(reviews)} review(s) → {filename}")
+        return filename
+
+
+# ─── Entry Point ──────────────────────────────────────────────────────────────
+def run(url: str, output_dir: str = "reviews_output") -> Optional[Path]:
+    """Scrape reviews from *url* and save them. Returns the output path."""
+    scraper = ReviewScraper()
+    storage = ReviewStorage(output_dir)
+
+    try:
+        reviews = scraper.scrape(url)
+    except RuntimeError as e:
+        log.error(f"Scraping failed: {e}")
+        return None
+
+    if not reviews:
+        log.warning("No reviews found. The page layout may not be supported.")
+        return None
+
+    return storage.save(reviews, url)
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) < 2:
+        print("Usage: python review_scraper.py <product-url> [output-dir]")
+        sys.exit(1)
+
+    target_url = sys.argv[1]
+    out_dir    = sys.argv[2] if len(sys.argv) > 2 else "reviews_output"
+    result     = run(target_url, out_dir)
+    if result:
+        print(f"\n✅  Reviews saved to: {result}")
+    else:
+        print("\n❌  Could not save reviews.")
+        sys.exit(1)
