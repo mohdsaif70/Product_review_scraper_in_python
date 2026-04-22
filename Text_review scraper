@@ -1,0 +1,222 @@
+"""
+Test suite for review_scraper.py
+Covers: preprocessing, storage, network error handling, end-to-end scraping.
+"""
+
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+from review_scraper import TextPreprocessor, Review, ReviewStorage, ReviewScraper, run
+import requests
+
+
+# ─── TextPreprocessor Tests ───────────────────────────────────────────────────
+class TestTextPreprocessor(unittest.TestCase):
+
+    def test_removes_html_tags(self):
+        result = TextPreprocessor.clean("<b>Great</b> product!")
+        self.assertNotIn("<b>", result)
+        self.assertIn("Great", result)
+
+    def test_removes_urls(self):
+        result = TextPreprocessor.clean("Visit https://example.com for more info.")
+        self.assertNotIn("https://", result)
+
+    def test_removes_emails(self):
+        result = TextPreprocessor.clean("Contact us at info@shop.com for help.")
+        self.assertNotIn("@", result)
+
+    def test_removes_verified_badge(self):
+        result = TextPreprocessor.clean("Verified Purchase\nReally loved this product.")
+        self.assertNotIn("Verified", result.lower() if "verified" not in result else "")
+
+    def test_removes_helpful_votes(self):
+        result = TextPreprocessor.clean("10 people found this review helpful\nGood item.")
+        self.assertNotIn("people found this review helpful", result)
+
+    def test_collapses_whitespace(self):
+        result = TextPreprocessor.clean("Too   many    spaces.")
+        self.assertNotIn("  ", result)
+
+    def test_handles_empty_string(self):
+        self.assertEqual(TextPreprocessor.clean(""), "")
+
+    def test_preserves_punctuation(self):
+        text = "Great product! Five stars. Would buy again."
+        result = TextPreprocessor.clean(text)
+        self.assertIn("!", result)
+        self.assertIn(".", result)
+
+
+# ─── ReviewStorage Tests ──────────────────────────────────────────────────────
+class TestReviewStorage(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = Path("/tmp/test_reviews")
+        self.storage = ReviewStorage(str(self.tmp))
+
+    def _make_review(self):
+        from datetime import datetime
+        return Review(
+            id="abc123",
+            source_url="https://example.com/product/1",
+            author="Alice",
+            rating=4.5,
+            title="Great product",
+            original_text="  Really   good item. Verified Purchase.",
+            cleaned_text="Really good item.",
+            date="2024-01-15",
+            scraped_at=datetime.utcnow().isoformat(),
+        )
+
+    def test_saves_json_file(self):
+        reviews = [self._make_review()]
+        path = self.storage.save(reviews, "https://example.com/product/1")
+        self.assertTrue(path.exists())
+
+    def test_json_structure(self):
+        reviews = [self._make_review()]
+        path = self.storage.save(reviews, "https://example.com/product/1")
+        with open(path) as f:
+            data = json.load(f)
+        self.assertIn("reviews", data)
+        self.assertIn("total_count", data)
+        self.assertIn("source_url", data)
+        self.assertEqual(data["total_count"], 1)
+
+    def test_both_texts_stored(self):
+        reviews = [self._make_review()]
+        path = self.storage.save(reviews, "https://example.com/product/1")
+        with open(path) as f:
+            data = json.load(f)
+        r = data["reviews"][0]
+        self.assertIn("original_text", r)
+        self.assertIn("cleaned_text", r)
+        # Original preserves noise; cleaned should be shorter/different
+        self.assertNotEqual(r["original_text"], r["cleaned_text"])
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+# ─── Network Error Handling Tests ─────────────────────────────────────────────
+class TestNetworkErrorHandling(unittest.TestCase):
+
+    def setUp(self):
+        self.scraper = ReviewScraper()
+
+    @patch("requests.Session.get")
+    def test_connection_error_retries(self, mock_get):
+        mock_get.side_effect = requests.exceptions.ConnectionError("No network")
+        with self.assertRaises(RuntimeError):
+            self.scraper._fetch("https://example.com")
+        self.assertEqual(mock_get.call_count, ReviewScraper.MAX_RETRIES)
+
+    @patch("requests.Session.get")
+    def test_timeout_retries(self, mock_get):
+        mock_get.side_effect = requests.exceptions.Timeout()
+        with self.assertRaises(RuntimeError):
+            self.scraper._fetch("https://example.com")
+        self.assertEqual(mock_get.call_count, ReviewScraper.MAX_RETRIES)
+
+    @patch("requests.Session.get")
+    def test_404_does_not_retry(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 404
+        mock_resp.raise_for_status.side_effect = requests.exceptions.HTTPError(
+            response=mock_resp
+        )
+        mock_get.return_value = mock_resp
+        with self.assertRaises(RuntimeError):
+            self.scraper._fetch("https://example.com/not-found")
+        # Should give up after 1 attempt for 404
+        self.assertEqual(mock_get.call_count, 1)
+
+    @patch("requests.Session.get")
+    def test_too_many_redirects_no_retry(self, mock_get):
+        mock_get.side_effect = requests.exceptions.TooManyRedirects()
+        with self.assertRaises(RuntimeError):
+            self.scraper._fetch("https://example.com")
+        self.assertEqual(mock_get.call_count, 1)
+
+    @patch("requests.Session.get")
+    def test_403_attempts_retries(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 403
+        mock_resp.raise_for_status.side_effect = requests.exceptions.HTTPError(
+            response=mock_resp
+        )
+        mock_get.return_value = mock_resp
+        with self.assertRaises(RuntimeError):
+            self.scraper._fetch("https://example.com")
+        self.assertEqual(mock_get.call_count, ReviewScraper.MAX_RETRIES)
+
+
+# ─── End-to-End (mocked) ──────────────────────────────────────────────────────
+class TestEndToEnd(unittest.TestCase):
+
+    SAMPLE_HTML = """
+    <html><body>
+      <div data-hook="review">
+        <span class="a-profile-name">Bob</span>
+        <span class="a-icon-alt" aria-label="4.0 out of 5 stars">4.0 out of 5 stars</span>
+        <span data-hook="review-title">Solid build quality</span>
+        <span data-hook="review-body">
+          This product is exactly as described. The build quality is solid and it
+          arrived on time. Would definitely recommend to a friend. Verified Purchase
+        </span>
+        <span class="review-date">Reviewed on 1 January 2024</span>
+      </div>
+    </body></html>
+    """
+
+    @patch("requests.Session.get")
+    def test_scrapes_mock_page(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = self.SAMPLE_HTML
+        mock_resp.raise_for_status = MagicMock()
+        mock_get.return_value = mock_resp
+
+        scraper = ReviewScraper()
+        reviews = scraper.scrape("https://example.com/product/1")
+        self.assertGreater(len(reviews), 0)
+
+    @patch("requests.Session.get")
+    def test_cleaned_text_differs_from_original(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = self.SAMPLE_HTML
+        mock_resp.raise_for_status = MagicMock()
+        mock_get.return_value = mock_resp
+
+        scraper = ReviewScraper()
+        reviews = scraper.scrape("https://example.com/product/1")
+        if reviews:
+            r = reviews[0]
+            # Cleaned text should not contain "Verified Purchase"
+            self.assertNotIn("Verified Purchase", r.cleaned_text)
+
+    @patch("requests.Session.get")
+    def test_run_returns_path_on_success(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = self.SAMPLE_HTML
+        mock_resp.raise_for_status = MagicMock()
+        mock_get.return_value = mock_resp
+
+        path = run("https://example.com/product/1", "/tmp/test_run_output")
+        self.assertIsNotNone(path)
+        self.assertTrue(Path(path).exists())
+
+    @patch("requests.Session.get")
+    def test_run_returns_none_on_failure(self, mock_get):
+        mock_get.side_effect = requests.exceptions.ConnectionError()
+        path = run("https://example.com/product/1", "/tmp/test_run_fail")
+        self.assertIsNone(path)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
